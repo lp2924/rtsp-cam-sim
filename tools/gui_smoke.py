@@ -71,6 +71,8 @@ def main() -> int:
                     Route("/cam/realmonitor?channel=1&subtype=0", "dahua")],
             sub_enabled=True, sub_width=704, sub_height=576,
             sub_fps=25.0, sub_kbps=512,
+            udp_enabled=True, udp_format="mpegts", udp_host="239.255.0.10",
+            udp_port=5000, udp_ttl=16,
         )],
     )
 
@@ -100,18 +102,21 @@ def main() -> int:
         app.processEvents()
 
     def encoder_pids() -> dict:
-        """采集主/子编码器子进程 PID（用于验证切主题不重启编码器）。"""
+        """采集主/子编码器 + UDP 发送子进程 PID（用于验证切主题不重启任何一路）。"""
         pids: dict = {}
         for sid, src in engine.sources.items():
             pids[f"{sid}:main"] = src._proc.pid if getattr(src, "_proc", None) else None
         for sid, src in engine.sub_sources.items():
             pids[f"{sid}:sub"] = src._proc.pid if getattr(src, "_proc", None) else None
+        for sid, src in engine.udp_sources.items():
+            pids[f"{sid}:udp"] = src._proc.pid if getattr(src, "_proc", None) else None
         return pids
 
     def stats_snapshot() -> dict:
         info = engine.stats().get(config.streams[0].id) or {}
         return {"state": info.get("state"), "clients": info.get("clients"),
-                "sub_state": info.get("sub_state"), "sub_clients": info.get("sub_clients")}
+                "sub_state": info.get("sub_state"), "sub_clients": info.get("sub_clients"),
+                "udp_state": info.get("udp_state")}
 
     def check_titlebar() -> None:
         """标题栏拖动 / 双击回归。
@@ -175,7 +180,8 @@ def main() -> int:
         print("切回深色 PID:", after_pids, "| 状态:", after_stats)
         pid_ok = base_pids == mid_pids == after_pids
         state_ok = (base_stats["state"] == mid_stats["state"] == after_stats["state"]
-                    and base_stats["clients"] == mid_stats["clients"] == after_stats["clients"])
+                    and base_stats["clients"] == mid_stats["clients"] == after_stats["clients"]
+                    and base_stats["udp_state"] == mid_stats["udp_state"] == after_stats["udp_state"])
         print(f"主题切换不重启编码器：PID 不变 = {pid_ok}；状态/客户端数不变 = {state_ok}")
 
         # ---- 主窗口：深色 / 浅色 ----
@@ -270,6 +276,40 @@ def main() -> int:
         snapshot(bili_dialog, "界面预览-哔哩哔哩-浅色.png")
         bili_dialog.close()
 
+        # ---- UDP 输出分组：深色 / 浅色（勾选态，含接收地址与播放提示）----
+        udp_spec = StreamSpec(
+            name="仓库-带 UDP 输出", source=sample, codec="h264",
+            width=1920, height=1080, fps=25.0, kbps=4096,
+            routes=[Route("/Streaming/Channels/101", "hikvision")],
+            udp_enabled=True, udp_format="mpegts", udp_host="239.255.0.10",
+            udp_port=5000, udp_ttl=16,
+        )
+        for theme, name in (("dark", "界面预览-UDP输出-深色.png"),
+                            ("light", "界面预览-UDP输出-浅色.png")):
+            switch_theme(theme)
+            udp_dialog = StreamDialog(config, spec=udp_spec, used_paths={},
+                                      used_udp_ports={5188: "其他流"}, parent=window)
+            udp_dialog.show()
+            app.processEvents()
+            udp_dialog.scroll_to_udp()
+            app.processEvents()
+            snapshot(udp_dialog, name)
+            udp_dialog.close()
+
+        # 端口冲突 / 非法地址的红字提示（不截图，只核对文案）
+        udp_dialog = StreamDialog(config, used_paths={}, used_udp_ports={5000: "别的流"},
+                                  parent=window)
+        udp_dialog.show()
+        udp_dialog.udp_check.setChecked(True)
+        app.processEvents()
+        print("UDP 端口冲突提示：", udp_dialog.udp_warn.text(),
+              "| 可见 =", udp_dialog.udp_warn.isVisible())
+        udp_dialog.udp_port_spin.setValue(5001)
+        app.processEvents()
+        print("换端口后提示：", repr(udp_dialog.udp_warn.text()),
+              "| 接收地址 =", udp_dialog.udp_url_label.text())
+        udp_dialog.close()
+
         # ---- 设置对话框：浅色 + 深色 ----
         switch_theme("light")
         settings = SettingsDialog(config, ["192.168.1.146"], parent=window,
@@ -296,6 +336,15 @@ def main() -> int:
         paths = [row._path for row in window._url_rows if row.isVisible()]
         print("详情地址前缀:", window.url_prefix.text(), "| 条数:", window.url_count.text())
         print("详情地址:\n" + "\n".join(f"  {p}" for p in paths))
+        print("详情面板 UDP 行:", window.kv_udp.key_label.text(), "|", window.kv_udp.value_label.text())
+        print("UDP 状态:", (engine.stats().get(config.streams[0].id) or {}).get("udp_state"),
+              "| 表格第 9 列:", window.table.item(0, 8).text())
+        # 收工：先把流和服务停掉。gui_smoke 之前直接 quit()，编码器/UDP 发送的
+        # ffmpeg 子进程会被留成孤儿继续往网络上灌流、白吃 CPU。
+        engine.stop_all()
+        engine.stop_server()
+        app.processEvents()
+        print("清理完成：已停止全部流与 RTSP 服务")
         app.quit()
 
     QTimer.singleShot(4000, capture)

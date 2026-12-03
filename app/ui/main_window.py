@@ -46,7 +46,7 @@ TABLE_HEADERS = ["状态", "名称", "编码", "主码流", "帧率", "码率", 
 
 # 表格列宽：名称列拉伸吃掉余量；路径列只给条数（完整地址在右侧详情里逐条显示，
 # 表格里塞长路径只会被截成「/Streaming…nels/101」这种半截字）
-COLUMN_WIDTHS = [76, 130, 52, 90, 44, 60, 84, 52, 46]
+COLUMN_WIDTHS = [76, 130, 52, 90, 44, 60, 84, 52, 74]
 
 
 def local_ipv4() -> List[str]:
@@ -641,10 +641,12 @@ class MainWindow(QMainWindow):
         self.kv_codec = KeyValue("编码", self.config.theme)
         self.kv_main = KeyValue("主码流", self.config.theme, mono=True)
         self.kv_sub = KeyValue("子码流", self.config.theme, mono=True)
+        self.kv_udp = KeyValue("UDP 输出", self.config.theme, mono=True)
         grid.addWidget(self.kv_policy, 0, 0)
         grid.addWidget(self.kv_codec, 0, 1)
         grid.addWidget(self.kv_main, 1, 0)
         grid.addWidget(self.kv_sub, 1, 1)
+        grid.addWidget(self.kv_udp, 2, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
@@ -655,6 +657,7 @@ class MainWindow(QMainWindow):
         url_head.setSpacing(8)
         url_title = QLabel("对外 RTSP 地址")
         url_title.setObjectName("SectionTitle")
+        self.url_title = url_title
         url_head.addWidget(url_title)
         self.url_count = QLabel("")
         self.url_count.setObjectName("SectionHint")
@@ -874,7 +877,8 @@ class MainWindow(QMainWindow):
                 str(spec.kbps),
                 (f"{spec.sub_width}×{spec.sub_height}" if spec.sub_active else "—"),
                 str(clients),
-                f"{len(spec.routes)} 条",
+                (f"{len(spec.routes)} 条" if spec.routes else "仅 UDP")
+                + (" ·UDP" if spec.udp_enabled and spec.routes else ""),
             ]
             for col, value in enumerate(values):
                 item = self.table.item(row, col)
@@ -888,7 +892,10 @@ class MainWindow(QMainWindow):
                     item.setForeground(QColor(self._state_color.get(state, self._tok["muted"])))
                     item.setToolTip(error or "")
                 elif col == 8:
-                    item.setToolTip("\n".join(self.engine.url_for(r.path) for r in spec.routes))
+                    tips = [self.engine.url_for(r.path) for r in spec.routes]
+                    if spec.udp_enabled:
+                        tips.append(spec.udp_url())
+                    item.setToolTip("\n".join(tips))
                     item.setTextAlignment(int(Qt.AlignmentFlag.AlignCenter))
                 elif col in (2, 3, 4, 5, 6, 7, 8):
                     # 规格数字用次要色：一列列纯白等宽字会比名称更抢眼，也更容易刺眼
@@ -936,10 +943,12 @@ class MainWindow(QMainWindow):
             self.detail_source.setText("在左侧列表中选择一路流查看详情")
             self.detail_pill.set_status("—", self._tok["muted"])
             self.detail_clients.setText("")
-            for kv in (self.kv_policy, self.kv_codec, self.kv_main, self.kv_sub):
+            for kv in (self.kv_policy, self.kv_codec, self.kv_main, self.kv_sub, self.kv_udp):
                 kv.set_value("—")
+            self.kv_udp.key_label.setText("UDP 输出")
             self._sync_url_rows([])
             self.url_count.setText("")
+            self.url_title.setText("对外 RTSP 地址")
             self.url_prefix.setText("")
             self.detail_hint.setText("")
             self.detail_hint.setVisible(False)
@@ -966,6 +975,15 @@ class MainWindow(QMainWindow):
             self.kv_sub.set_value("未启用")
             self.detail_clients.setText(f"客户端 {info['clients'] if info else 0}")
 
+        # UDP 输出：地址 + 运行状态；UDP 无连接，接收端数量统计不到，统一写「—」
+        if spec.udp_enabled:
+            udp_state = STATE_TEXT.get((info or {}).get("udp_state", ""), "未启动")
+            self.kv_udp.key_label.setText(f"UDP · {udp_state}")
+            self.kv_udp.set_value(spec.udp_url())
+        else:
+            self.kv_udp.key_label.setText("UDP 输出")
+            self.kv_udp.set_value("未启用")
+
         entries = []
         for route in spec.routes:
             caption = route_label(route.path)
@@ -974,13 +992,21 @@ class MainWindow(QMainWindow):
                         else f"{spec.width}×{spec.height}")
                 caption = f"{caption} · {size}"
             entries.append((self.engine.url_for(route.path), route.path, caption))
+        if spec.udp_enabled:
+            entries.append((spec.udp_url(), spec.udp_url(),
+                            f"UDP 输出 · {spec.udp_format_text} · TTL {spec.udp_ttl} · 接收端 —"))
         self._sync_url_rows(entries)
         self.url_count.setText(f"{len(entries)} 条")
-        self.url_prefix.setText(self.engine.url_for(""))
+        self.url_title.setText("对外地址" if spec.udp_enabled else "对外 RTSP 地址")
+        self.url_prefix.setText(self.engine.url_for("") if spec.routes
+                                else "对外 RTSP 地址未配置（仅 UDP 输出）")
 
         hint = ""
+        udp_error = (info or {}).get("udp_error", "")
         if info and info.get("error"):
             hint = "错误信息：" + info["error"]
+        elif udp_error:
+            hint = "UDP 错误：" + udp_error
         self.detail_hint.setText(hint)
         self.detail_hint.setVisible(bool(hint))
 
@@ -1004,7 +1030,8 @@ class MainWindow(QMainWindow):
     # 流操作
     # ------------------------------------------------------------------ #
     def on_add(self) -> None:
-        dialog = StreamDialog(self.config, used_paths=self.config.used_paths(), parent=self)
+        dialog = StreamDialog(self.config, used_paths=self.config.used_paths(),
+                              used_udp_ports=self.config.used_udp_ports(), parent=self)
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.spec is None:
             return
         self.config.streams.append(dialog.spec)
@@ -1019,7 +1046,10 @@ class MainWindow(QMainWindow):
         if spec is None:
             return
         used = {path: name for path, name in self.config.used_paths().items() if name != spec.name}
-        dialog = StreamDialog(self.config, spec=spec, used_paths=used, parent=self)
+        used_udp = {port: name for port, name in self.config.used_udp_ports().items()
+                    if name != spec.name}
+        dialog = StreamDialog(self.config, spec=spec, used_paths=used,
+                              used_udp_ports=used_udp, parent=self)
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.spec is None:
             return
         new_spec = dialog.spec
@@ -1071,7 +1101,8 @@ class MainWindow(QMainWindow):
             self._refresh()
 
     def on_start_all(self) -> None:
-        if not self.engine.server_running:
+        need_server = any(spec.routes for spec in self.config.streams)
+        if need_server and not self.engine.server_running:
             QMessageBox.information(self, "服务未启动", "请先启动 RTSP 服务。")
             return
         self.engine.start_all()
@@ -1086,9 +1117,13 @@ class MainWindow(QMainWindow):
         spec = self._selected_spec()
         if spec is None:
             return
-        text = "\n".join(self.engine.url_for(route.path) for route in spec.routes)
-        QApplication.clipboard().setText(text)
-        self.append_log("info", f"已复制「{spec.name}」的 {len(spec.routes)} 条地址到剪贴板")
+        lines = [self.engine.url_for(route.path) for route in spec.routes]
+        if spec.udp_enabled:
+            lines.append(spec.udp_url())
+        if not lines:
+            return
+        QApplication.clipboard().setText("\n".join(lines))
+        self.append_log("info", f"已复制「{spec.name}」的 {len(lines)} 条地址到剪贴板")
 
     # ------------------------------------------------------------------ #
     def on_sample(self) -> None:

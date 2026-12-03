@@ -47,6 +47,49 @@ def run_cmd(args: list[str], timeout: float = 30.0):
         return -1, "", str(exc)
 
 
+def free_udp_port(start: int, span: int = 200) -> int:
+    """从 start 开始找一个真正空闲的 UDP 端口（本机上可能有别的程序占着 5050 之类）。"""
+    import socket
+
+    for port in range(start, start + span):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(("0.0.0.0", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    raise RuntimeError(f"{start} 起 {span} 个端口都被占用，无法做 UDP 自检")
+
+
+def udp_receive(binary: str, args: list[str], url: str, start_sender, timeout: float = 45.0):
+    """先起接收端、再起发送端，返回接收端的 (returncode, stdout, stderr)。
+
+    ``args`` 里的 ``@URL@`` 会被替换成收流地址（放在参数中的正确位置）。
+    真实客户端是「先连上再等流」，这样接入时就能拿到参数集；
+    反过来（发送端先开）客户端是中途接入，H.264 会先报一串
+    「non-existing PPS」的假告警，测「连续解码无告警」时并不公平。
+    """
+    argv = [binary] + [part.replace("@URL@", url) for part in args]
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=0x08000000)
+    time.sleep(1.5)                              # 等接收端完成 bind
+    try:
+        start_sender()
+    except Exception:
+        proc.kill()
+        proc.communicate()
+        raise
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, err = proc.communicate()
+        return -9, out.decode("utf-8", "replace"), "接收超时"
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -371,6 +414,148 @@ def main() -> int:
     report("聚合状态含主/子两路", st.get("state") == "running" and st.get("sub_state") == "running",
            f"state={st.get('state')} main={st.get('main_state')} sub={st.get('sub_state')}")
     engine.stop_stream(dual_spec.id)
+
+    # --- 4.95 UDP 输出：裸 MPEG-TS / RTP / 只开 UDP ---
+    # 单播自检统一走 127.0.0.1；组播在不同网卡/防火墙下行为不一致，只验证能启动
+    udp_base = int(os.environ.get("SELFTEST_UDP_PORT", "5100"))
+    ts_port = free_udp_port(udp_base)
+    rtp_port = free_udp_port(ts_port + 1)
+    only_port = free_udp_port(rtp_port + 1)
+    mcast_port = free_udp_port(only_port + 1)
+
+    def udp_spec_of(name: str, port: int, fmt: str, routes: list, host: str = "127.0.0.1"):
+        return StreamSpec(
+            name=name, source=SAMPLE, codec="h264",
+            width=1920, height=1080, fps=25.0, kbps=4096,
+            routes=routes, loop=True,
+            udp_enabled=True, udp_format=fmt, udp_host=host, udp_port=port, udp_ttl=16,
+        )
+
+    # (a) 裸 MPEG-TS：先让 ffprobe 就位（客户端先接入，避免中途接入丢参数集的假告警），
+    #     再启动发送，应该能读出 h264 / 1920×1080
+    ts_spec = udp_spec_of("UDP-MPEGTS", ts_port, "mpegts", [Route("/udp/main", "generic")])
+    ts_url = f"udp://@127.0.0.1:{ts_port}"
+    ts_box: dict[str, object] = {}
+
+    def start_ts_sender() -> None:
+        engine.start_stream(ts_spec)
+        ts_box["sender"] = engine.udp_sources.get(ts_spec.id)
+
+    rc, out, err = udp_receive(ffprobe, [
+        "-v", "error", "-rw_timeout", "15000000",
+        "-show_entries", "stream=codec_name,width,height", "-of", "json", "@URL@",
+    ], ts_url, start_ts_sender)
+    ts_sender = ts_box.get("sender")
+    ts_detail = ""
+    if rc == 0 and out.strip():
+        info = json.loads(out)["streams"][0]
+        ts_detail = f"{info.get('codec_name')} {info.get('width')}x{info.get('height')}"
+    else:
+        ts_detail = (err or out).strip().splitlines()[-1] if (err or out) else f"rc={rc}"
+    report("UDP(MPEG-TS)：ffprobe 收到 h264 / 1920×1080",
+           rc == 0 and '"codec_name": "h264"' in out
+           and '"width": 1920' in out and '"height": 1080' in out, ts_detail)
+    report("UDP(MPEG-TS) 发送进程处于运行态",
+           bool(ts_sender) and ts_sender.state == "running",
+           f"state={ts_sender.state if ts_sender else 'none'}")
+    engine.stop_stream(ts_spec.id)
+
+    # (b) 连续解码 3 秒：同样客户端先就位，-re 限速正常时这一段应该零告警
+    time.sleep(0.5)
+    decode_box: dict[str, object] = {}
+
+    def start_ts_sender_again() -> None:
+        engine.start_stream(ts_spec)
+        decode_box["sender"] = engine.udp_sources.get(ts_spec.id)
+
+    rc, _out, err = udp_receive(ffmpeg, [
+        "-hide_banner", "-v", "warning", "-rw_timeout", "15000000",
+        "-i", "@URL@", "-t", "3", "-f", "null", "-",
+    ], ts_url, start_ts_sender_again, timeout=60)
+    report("UDP(MPEG-TS) 连续解码 3 秒无告警", rc == 0 and not err.strip(),
+           err.strip()[:200] or f"rc={rc}")
+    engine.stop_stream(ts_spec.id)
+
+    # (c) MPEG-TS over RTP：换一种封装再验一次（ffmpeg 家族收纯 RTP 要靠 SDP）
+    rtp_spec = udp_spec_of("UDP-RTP", rtp_port, "rtp", [Route("/udp/rtp", "generic")])
+    engine.start_stream(rtp_spec)
+    rtp_sender = engine.udp_sources.get(rtp_spec.id)
+    rtp_state = wait_state(rtp_sender, ("running",), 20)
+    sdp_path = getattr(rtp_sender, "sdp_path", "") if rtp_sender else ""
+    deadline = time.time() + 12
+    while time.time() < deadline and not (sdp_path and os.path.isfile(sdp_path)):
+        time.sleep(0.2)
+    rc, out, err = run_cmd([
+        ffprobe, "-v", "error", "-protocol_whitelist", "file,udp,rtp",
+        "-show_entries", "stream=codec_name,width,height", "-of", "json", sdp_path,
+    ], timeout=35)
+    report("UDP(RTP)：按 SDP 收到 h264 流",
+           rtp_state == "running" and rc == 0 and '"codec_name": "h264"' in out,
+           f"state={rtp_state} sdp={os.path.basename(sdp_path) or '无'} "
+           + (f"rc={rc} {err.strip().splitlines()[-1]}" if rc != 0 and err.strip() else ""))
+    engine.stop_stream(rtp_spec.id)
+
+    # (d) 只开 UDP、不配任何 RTSP 路径：应当正常启动而不是抛「没有配置任何 RTSP 路径」
+    only_spec = udp_spec_of("UDP-ONLY", only_port, "mpegts", [])
+    only_error = ""
+    try:
+        engine.start_stream(only_spec)
+    except Exception as exc:
+        only_error = str(exc)
+    only_sender = engine.udp_sources.get(only_spec.id)
+    only_state = wait_state(only_sender, ("running",), 20) if only_sender else "none"
+    only_stats = engine.stats().get(only_spec.id, {})
+    report("仅 UDP（无 RTSP 路径）可正常启动",
+           not only_error and only_state == "running" and only_stats.get("udp_state") == "running",
+           f"state={only_state} udp={only_stats.get('udp_state')}"
+           + (f" 错误={only_error}" if only_error else ""))
+    engine.stop_stream(only_spec.id)
+
+    # (e) 组播地址：只验证能启动且日志里明确写了发送地址（组播可达性依赖网卡/防火墙，不做断言）
+    mcast_spec = udp_spec_of("UDP-MCAST", mcast_port, "mpegts", [],
+                             host="239.255.0.10")
+    mcast_error = ""
+    try:
+        engine.start_stream(mcast_spec)
+    except Exception as exc:
+        mcast_error = str(exc)
+    mcast_sender = engine.udp_sources.get(mcast_spec.id)
+    mcast_state = wait_state(mcast_sender, ("running",), 20) if mcast_sender else "none"
+    mcast_logged = any("UDP 输出：udp://@239.255.0.10" in line for line in logs)
+    report("组播地址可启动并记录发送地址",
+           not mcast_error and mcast_state == "running" and mcast_logged,
+           f"state={mcast_state} 日志={'有' if mcast_logged else '无'}"
+           + (f" 错误={mcast_error}" if mcast_error else ""))
+    engine.stop_stream(mcast_spec.id)
+
+    # (f) 中途接入：发送端已经在跑，接收端这时才打开地址。
+    #     真实用途就是「测试程序随时接入」，所以这条必须过：
+    #     以前 -tune zerolatency(sliced-threads) 会让接收端永远卡在
+    #     "non-existing PPS 0 referenced"，这里用「解码出的帧数」兜住这个回归。
+    time.sleep(0.5)
+    mid_port = free_udp_port(mcast_port + 2)
+    mid_spec = udp_spec_of("UDP-MIDJOIN", mid_port, "mpegts", [Route("/udp/mid", "generic")])
+    engine.start_stream(mid_spec)
+    mid_sender = engine.udp_sources.get(mid_spec.id)
+    mid_state = wait_state(mid_sender, ("running",), 20) if mid_sender else "none"
+    time.sleep(3.0)                      # 发送端先跑一会儿，制造「中途接入」
+    rc, out, err = run_cmd([
+        ffmpeg, "-hide_banner", "-v", "warning", "-nostats",
+        "-rw_timeout", "15000000", "-i", f"udp://@127.0.0.1:{mid_port}",
+        "-t", "4", "-progress", "pipe:1", "-f", "null", "-",
+    ], timeout=60)
+    frames = 0
+    for line in out.splitlines():
+        if line.startswith("frame="):
+            try:
+                frames = max(frames, int(line.split("=", 1)[1]))
+            except ValueError:
+                pass
+    pps_errors = err.count("non-existing PPS")
+    report("UDP(MPEG-TS) 中途接入可正常解码（1080p 无花屏卡死）",
+           mid_state == "running" and rc == 0 and frames >= 60 and pps_errors <= 40,
+           f"state={mid_state} 解出帧数={frames} 参数集告警={pps_errors} rc={rc}")
+    engine.stop_stream(mid_spec.id)
 
     # --- 5. 停止后客户端应拿不到流 ---
     engine.stop_stream(spec.id)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -16,6 +17,49 @@ PROJECT_ROOT = os.path.dirname(APP_DIR)
 
 VALID_THEMES = ("dark", "light")
 DEFAULT_THEME = "dark"
+
+# ---------------------------------------------------------------------- #
+# UDP 输出
+# ---------------------------------------------------------------------- #
+# 两种形态：裸 MPEG-TS（-f mpegts）与 MPEG-TS over RTP（-f rtp），
+# 都是摄像机 / 编码器常见的 UDP 输出方式，只吃 UDP 的测试程序都能直接接。
+UDP_FORMATS = {"mpegts": "裸 MPEG-TS / UDP", "rtp": "MPEG-TS over RTP"}
+UDP_FORMAT_DEFAULT = "mpegts"
+UDP_DEFAULT_HOST = "239.255.0.10"          # 组播默认组地址（摄像机常用段）
+UDP_DEFAULT_PORT = 5000
+UDP_DEFAULT_TTL = 16
+# 主机名形式（允许 localhost / 机器名这类写法，冒号与空格一律拒绝）
+_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9\-.]*[A-Za-z0-9])?$")
+
+
+def normalize_udp_format(value: str | None) -> str:
+    text = (value or "").strip().lower()
+    return text if text in UDP_FORMATS else UDP_FORMAT_DEFAULT
+
+
+def udp_endpoint_error(host: str, port: int) -> str:
+    """校验 UDP 目的地址与端口，返回中文错误文案（空字符串表示合法）。"""
+    host = (host or "").strip()
+    if not host:
+        return "UDP 地址不能为空"
+    if " " in host or ":" in host or "/" in host:
+        return f"UDP 地址不合法：{host}"
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        if not _HOSTNAME_RE.match(host):
+            return f"UDP 地址不合法：{host}"
+    if not (1 <= int(port) <= 65535):
+        return f"UDP 端口超出范围（1–65535）：{port}"
+    return ""
+
+
+def is_multicast_host(host: str) -> bool:
+    """是否是 IPv4 组播地址（224.0.0.0–239.255.255.255）。"""
+    try:
+        return ipaddress.IPv4Address((host or "").strip()).is_multicast
+    except ValueError:
+        return False
 
 
 def _resolve_config_path() -> str:
@@ -167,6 +211,12 @@ class StreamSpec:
     sub_height: int = 576
     sub_fps: float = 25.0
     sub_kbps: int = 512
+    # UDP 输出（可选）：与 RTSP 并存，也可以只开 UDP 不配任何 RTSP 路径
+    udp_enabled: bool = False
+    udp_format: str = UDP_FORMAT_DEFAULT     # mpegts = 裸 MPEG-TS；rtp = MPEG-TS over RTP
+    udp_host: str = UDP_DEFAULT_HOST         # 组播 239.x / 单播 127.0.0.1、192.168.x 均可
+    udp_port: int = UDP_DEFAULT_PORT
+    udp_ttl: int = UDP_DEFAULT_TTL           # 组播 TTL（跨网段时才起作用）
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
 
     @property
@@ -201,6 +251,38 @@ class StreamSpec:
     def route_paths(self) -> List[str]:
         return [r.path for r in self.routes]
 
+    # ---- UDP 输出的展示 / 校验辅助 ---- #
+    @property
+    def udp_scheme(self) -> str:
+        """udp（裸 MPEG-TS）或 rtp（MPEG-TS over RTP）。"""
+        return "rtp" if normalize_udp_format(self.udp_format) == "rtp" else "udp"
+
+    @property
+    def udp_format_text(self) -> str:
+        return UDP_FORMATS[normalize_udp_format(self.udp_format)]
+
+    @property
+    def udp_active(self) -> bool:
+        """开关打开且地址合法时才算真的会起发送进程。"""
+        return bool(self.udp_enabled) and not udp_endpoint_error(self.udp_host, self.udp_port)
+
+    @property
+    def udp_is_multicast(self) -> bool:
+        return is_multicast_host(self.udp_host)
+
+    def udp_url(self) -> str:
+        """接收端填写的地址，例如 udp://@239.255.0.10:5000 / rtp://@239.255.0.10:5000。"""
+        return f"{self.udp_scheme}://@{self.udp_host}:{int(self.udp_port)}"
+
+    def udp_send_url(self) -> str:
+        """发送端（ffmpeg 输出）使用的地址，不带 @。"""
+        return f"{self.udp_scheme}://{self.udp_host}:{int(self.udp_port)}"
+
+    def udp_text(self) -> str:
+        """详情面板用的一行描述。"""
+        return f"{self.udp_url()} · {self.udp_format_text} · TTL {int(self.udp_ttl)}"
+
+
     def to_dict(self) -> dict:
         data = asdict(self)
         data["routes"] = [r.to_dict() for r in self.routes]
@@ -225,6 +307,12 @@ class StreamSpec:
             sub_height=int(data.get("sub_height", 720)),
             sub_fps=float(data.get("sub_fps", 25.0)),
             sub_kbps=int(data.get("sub_kbps", 1024)),
+            # UDP 输出：旧配置没有这些字段，默认关闭、不改任何行为
+            udp_enabled=bool(data.get("udp_enabled", False)),
+            udp_format=normalize_udp_format(data.get("udp_format")),
+            udp_host=str(data.get("udp_host") or UDP_DEFAULT_HOST),
+            udp_port=int(data.get("udp_port", UDP_DEFAULT_PORT) or UDP_DEFAULT_PORT),
+            udp_ttl=int(data.get("udp_ttl", UDP_DEFAULT_TTL) or UDP_DEFAULT_TTL),
             id=data.get("id") or uuid.uuid4().hex[:8],
         )
 
@@ -300,4 +388,12 @@ class AppConfig:
         for spec in self.streams:
             for route in spec.routes:
                 result[route.path] = spec.name
+        return result
+
+    def used_udp_ports(self) -> Dict[int, str]:
+        """UDP 端口 -> 所属流名称：同一端口被两路流同时发送基本一定是配置错误。"""
+        result: Dict[int, str] = {}
+        for spec in self.streams:
+            if getattr(spec, "udp_enabled", False):
+                result[int(spec.udp_port)] = spec.name
         return result

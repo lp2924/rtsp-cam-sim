@@ -14,8 +14,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import (
-    AppConfig, Route, StreamSpec, default_stream_name, is_network_source,
-    is_sub_route, source_kind,
+    AppConfig, Route, StreamSpec, default_stream_name, is_multicast_host,
+    is_network_source, is_sub_route, normalize_udp_format, source_kind,
+    udp_endpoint_error, UDP_DEFAULT_HOST, UDP_DEFAULT_PORT, UDP_DEFAULT_TTL, UDP_FORMATS,
 )
 from ..vendors import VENDORS, get_vendor, route_label
 from .theme import MONO_FAMILY, normalize_theme, polish_scroll_holders
@@ -44,10 +45,12 @@ SUB_RESOLUTIONS = [
 
 class StreamDialog(QDialog):
     def __init__(self, config: AppConfig, *, spec: StreamSpec | None = None,
-                 used_paths: Dict[str, str] | None = None, parent=None):
+                 used_paths: Dict[str, str] | None = None,
+                 used_udp_ports: Dict[int, str] | None = None, parent=None):
         super().__init__(parent)
         self.config = config
         self.used_paths = {k: v for k, v in (used_paths or {}).items()}
+        self.used_udp_ports = {int(k): v for k, v in (used_udp_ports or {}).items()}
         self._editing_id = spec.id if spec else ""
         self._loading = True
         self._path_items: Dict[str, Tuple[QTreeWidgetItem, str, str]] = {}   # path -> (节点, 厂商, main/sub)
@@ -62,6 +65,7 @@ class StreamDialog(QDialog):
         self._load(spec)
         self._loading = False
         self._on_sub_toggled(self.sub_check.isChecked())   # 统一按开关状态启用/禁用子码流控件
+        self._on_udp_toggled(self.udp_check.isChecked())    # UDP 控件同理
         self._sync_preview()
         polish_scroll_holders(self, normalize_theme(self.config.theme))
 
@@ -105,6 +109,7 @@ class StreamDialog(QDialog):
         root.addWidget(self._codec_section())
         root.addWidget(self._sub_section())
         root.addWidget(self._route_section())
+        root.addWidget(self._udp_section())
         root.addWidget(self._preview_section())
         root.addStretch(1)
 
@@ -330,6 +335,125 @@ class StreamDialog(QDialog):
         self._sections.append(card)
         return card
 
+    # ---- UDP 输出（可选，第三个进程）---- #
+    def _udp_section(self) -> SectionCard:
+        card = SectionCard("UDP 输出", "可选，与 RTSP 并存；也可只开 UDP", self.config.theme)
+        self.udp_card = card
+
+        self.udp_check = QCheckBox("同时按 UDP 输出（给只吃 UDP 的测试程序用）")
+        self.udp_check.toggled.connect(self._on_udp_toggled)
+        card.add_full(self.udp_check)
+
+        self.udp_format_combo = QComboBox()
+        for key, label in UDP_FORMATS.items():
+            self.udp_format_combo.addItem(label, key)
+        self.udp_format_combo.currentIndexChanged.connect(self._refresh_udp)
+        card.add_field("封装格式", self.udp_format_combo)
+
+        self.udp_host_edit = QLineEdit()
+        self.udp_host_edit.setPlaceholderText("组播 239.255.0.10 / 单播 127.0.0.1、192.168.1.50")
+        self.udp_host_edit.setText(UDP_DEFAULT_HOST)
+        self.udp_host_edit.textChanged.connect(self._refresh_udp)
+        self.udp_port_spin = QSpinBox()
+        self.udp_port_spin.setRange(1, 65535)
+        self.udp_port_spin.setValue(UDP_DEFAULT_PORT)
+        self.udp_port_spin.setPrefix("端口 ")
+        self.udp_port_spin.valueChanged.connect(self._refresh_udp)
+        self.udp_ttl_spin = QSpinBox()
+        self.udp_ttl_spin.setRange(1, 255)
+        self.udp_ttl_spin.setValue(UDP_DEFAULT_TTL)
+        self.udp_ttl_spin.setPrefix("TTL ")
+        self.udp_ttl_spin.valueChanged.connect(self._refresh_udp)
+        addr_row = QHBoxLayout()
+        addr_row.setSpacing(8)
+        addr_row.addWidget(self.udp_host_edit, 1)
+        addr_row.addWidget(self.udp_port_spin)
+        addr_row.addWidget(self.udp_ttl_spin)
+        self.udp_addr_widget = QWidget()
+        self.udp_addr_widget.setLayout(addr_row)
+        card.add_field("目的地址", self.udp_addr_widget)
+
+        self.udp_url_label = QLabel("")
+        self.udp_url_label.setObjectName("SectionHint")
+        self.udp_url_label.setStyleSheet(
+            f'font-family: {MONO_FAMILY}; font-size: 12px;')
+        self.udp_url_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        card.add_full(self.udp_url_label)
+
+        self.udp_hint = QLabel("")
+        self.udp_hint.setObjectName("SectionHint")
+        self.udp_hint.setWordWrap(True)
+        card.add_full(self.udp_hint)
+
+        self.udp_warn = QLabel("")
+        self.udp_warn.setObjectName("Warn")
+        self.udp_warn.setWordWrap(True)
+        self.udp_warn.setVisible(False)
+        card.add_full(self.udp_warn)
+
+        self._sections.append(card)
+        self._on_udp_toggled(False)
+        return card
+
+    def scroll_to_udp(self) -> None:
+        """滚动到 UDP 分组（截图 / 定位用）。"""
+        area = self.findChild(QScrollArea)
+        if area is not None and getattr(self, "udp_card", None) is not None:
+            area.ensureWidgetVisible(self.udp_card, 0, 8)
+
+    def _on_udp_toggled(self, checked: bool) -> None:
+        for widget in (self.udp_format_combo, self.udp_addr_widget):
+            widget.setEnabled(checked)
+        self._refresh_udp()
+
+    def _udp_values(self) -> tuple[str, int]:
+        return (self.udp_host_edit.text().strip(), self.udp_port_spin.value())
+
+    def _refresh_udp(self, *args) -> None:
+        if self._loading:
+            return
+        checked = self.udp_check.isChecked()
+        host, port = self._udp_values()
+        scheme = "rtp" if (self.udp_format_combo.currentData() == "rtp") else "udp"
+        fmt_text = UDP_FORMATS.get(scheme, UDP_FORMATS["mpegts"])
+
+        self.udp_url_label.setText(
+            f"接收地址：{scheme}://@{host or '—'}:{port}　·　{fmt_text}")
+
+        kind = "组播" if is_multicast_host(host) else "单播"
+        if checked:
+            if scheme == "rtp":
+                play = (f"VLC：打开网络串流填 {scheme}://@{host}:{port}　"
+                        f"ffplay/ffprobe 收 RTP 需要配套 SDP（发送时会生成，路径写在运行日志里，"
+                        f"用 -protocol_whitelist file,udp,rtp -i 该文件）")
+            else:
+                play = (f"ffplay -i {scheme}://@{host}:{port}　"
+                        f"（VLC：媒体 → 打开网络串流 → 填 {scheme}://@{host}:{port}）")
+            self.udp_hint.setText(
+                f"{kind}输出，按实时速率发送（本地文件不会瞬间灌满网络）；接收端需要 {port} 端口可收包。"
+                f"\n{play}")
+        else:
+            self.udp_hint.setText(
+                "勾选后程序会额外起一个 ffmpeg 进程，把同一路画面以 MPEG-TS 直接发到上面的地址；"
+                "与 RTSP 路径互不影响，也可以不配 RTSP 路径、只用 UDP。")
+
+        problems: List[str] = []
+        if checked:
+            error = udp_endpoint_error(host, port)
+            if error:
+                problems.append(error)
+            owner = self.used_udp_ports.get(port)
+            if owner and not error:
+                problems.append(f"UDP 端口 {port} 已被「{owner}」占用")
+        if problems:
+            self.udp_warn.setText("；".join(problems))
+            self.udp_warn.setVisible(True)
+        else:
+            self.udp_warn.setText("")
+            self.udp_warn.setVisible(False)
+        self._sync_preview()
+
     # ---- 地址预览 ---- #
     def _preview_section(self) -> SectionCard:
         card = SectionCard("地址预览", "客户端实际填写的地址", self.config.theme)
@@ -420,6 +544,14 @@ class StreamDialog(QDialog):
         self.sub_kbps_spin.setValue(spec.sub_kbps)
         self.loop_check.setChecked(bool(spec.loop))
         self._update_loop_hint()
+
+        # UDP 输出（旧配置里字段为默认值：关闭 + 组播 239.255.0.10:5000）
+        self.udp_check.setChecked(bool(getattr(spec, "udp_enabled", False)))
+        fmt = normalize_udp_format(getattr(spec, "udp_format", "mpegts"))
+        self.udp_format_combo.setCurrentIndex(max(self.udp_format_combo.findData(fmt), 0))
+        self.udp_host_edit.setText(getattr(spec, "udp_host", UDP_DEFAULT_HOST) or UDP_DEFAULT_HOST)
+        self.udp_port_spin.setValue(int(getattr(spec, "udp_port", UDP_DEFAULT_PORT) or UDP_DEFAULT_PORT))
+        self.udp_ttl_spin.setValue(int(getattr(spec, "udp_ttl", UDP_DEFAULT_TTL) or UDP_DEFAULT_TTL))
 
         custom_paths: List[str] = []
         for route in spec.routes:
@@ -669,13 +801,22 @@ class StreamDialog(QDialog):
                 lines.append(f"rtsp://{ip}:{self.config.port}{route.path}    [{size}]")
             else:
                 lines.append(f"rtsp://{ip}:{self.config.port}{route.path}")
-        self.preview.setPlainText("\n".join(lines) or "（尚未选择任何路径）")
+        if self.udp_check.isChecked():
+            host, port = self._udp_values()
+            scheme = "rtp" if self.udp_format_combo.currentData() == "rtp" else "udp"
+            lines.append(f"{scheme}://@{host}:{port}    [UDP 输出]")
+        self.preview.setPlainText("\n".join(lines) or "（尚未选择任何路径，也没有开启 UDP 输出）")
 
         conflicts = []
         for route in routes:
             owner = self.used_paths.get(route.path)
             if owner:
                 conflicts.append(f"{route.path} 已被「{owner}」占用")
+        if self.udp_check.isChecked():
+            host, port = self._udp_values()
+            owner = self.used_udp_ports.get(port)
+            if owner and not udp_endpoint_error(host, port):
+                conflicts.append(f"UDP 端口 {port} 已被「{owner}」占用")
         if conflicts:
             self.warn_label.setText("路径冲突：" + "；".join(conflicts))
             self.warn_label.setVisible(True)
@@ -699,9 +840,22 @@ class StreamDialog(QDialog):
 
         name = self.name_edit.text().strip() or default_stream_name(source)
         routes = self.collect_routes()
-        if not routes:
-            QMessageBox.warning(self, "缺少路径", "请至少勾选或填写一条 RTSP 路径。")
+        udp_on = self.udp_check.isChecked()
+        udp_host, udp_port = self._udp_values()
+        if not routes and not udp_on:
+            QMessageBox.warning(self, "缺少输出",
+                                "请至少勾选或填写一条 RTSP 路径，或勾选「UDP 输出」只发 UDP。")
             return
+        if udp_on:
+            error = udp_endpoint_error(udp_host, udp_port)
+            if error:
+                QMessageBox.warning(self, "UDP 地址不合法", error)
+                return
+            owner = self.used_udp_ports.get(udp_port)
+            if owner:
+                QMessageBox.warning(self, "UDP 端口冲突",
+                                    f"UDP 端口 {udp_port} 已被「{owner}」占用，请换一个端口。")
+                return
         conflicts = [r.path for r in routes if r.path in self.used_paths]
         if conflicts:
             QMessageBox.warning(self, "路径冲突",
@@ -723,6 +877,11 @@ class StreamDialog(QDialog):
             sub_height=self.sub_height_spin.value(),
             sub_fps=float(self.sub_fps_spin.value()),
             sub_kbps=self.sub_kbps_spin.value(),
+            udp_enabled=udp_on,
+            udp_format=self.udp_format_combo.currentData() or "mpegts",
+            udp_host=udp_host,
+            udp_port=int(udp_port),
+            udp_ttl=int(self.udp_ttl_spin.value()),
             id=self._editing_id or StreamSpec(name=name, source=source).id,
         )
         self.accept()

@@ -63,12 +63,74 @@ def find_ffmpeg(explicit: str | None = None) -> Optional[str]:
     return None
 
 
+def _scale_filter(width: int, height: int, fps: float) -> str:
+    """等比缩放 + 补黑边 + 固定帧率，输出 yuv420p（与摄像机出厂画面一致）。"""
+    return (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bicubic,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+        f"fps={fps},format=yuv420p"
+    )
+
+
+def _encoder_args(codec: str, preset: str, gop: int, *,
+                  low_latency: bool = True, inband_headers: bool = False) -> List[str]:
+    """编码器参数：固定 GOP + 每个关键帧重复参数集（SPS/PPS）。
+
+    low_latency=True 时加 ``-tune zerolatency``。注意它会让 x264/x265 打开
+    sliced-threads（一帧切成多条 slice）。RTSP 通道没问题（服务端会给新客户端
+    从关键帧开始推），但**裸 UDP 不行**：接收端中途接入时拿不到可用的参数集，
+    会一直刷 ``non-existing PPS 0 referenced`` 而永远不同步。
+    所以 UDP 输出走 low_latency=False（仍然 ``-bf 0``，延迟依旧很低）。
+
+    inband_headers=True 时加 ``-flags:v -global_header``：mpegts 复用器默认声明
+    全局头，ffmpeg 会据此把编解码器自身的 repeat-headers 关掉，参数集只写一次；
+    关掉该标志才能让 SPS/PPS 随每个 IDR 一起进码流——这是真实摄像机的做法，
+    也是 VLC 等播放器中途打开 UDP 地址能立刻出画面的前提。
+    """
+    head: List[str] = []
+    if low_latency:
+        head += ["-tune", "zerolatency"]
+    if inband_headers:
+        head += ["-flags:v", "-global_header"]
+    if codec == "h265":
+        return [
+            "-c:v", "libx265", "-preset", preset, *head,
+            "-x265-params",
+            f"aud=1:keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:"
+            f"repeat-headers=1:log-level=error",
+        ]
+    return [
+        "-c:v", "libx264", "-preset", preset, *head,
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-x264-params",
+        f"aud=1:keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:repeat-headers=1",
+    ]
+
+
+def _input_args(source: str, *, network: bool, loop: bool,
+                rtsp_input_transport: str) -> List[str]:
+    """输入侧参数（本地文件循环 / 网络源重连 / RTSP 传输方式）。"""
+    opts: List[str] = ["-fflags", "+genpts"]
+    if network:
+        scheme = source.split("://", 1)[0].strip().lower()
+        if scheme in ("rtsp", "rtsps"):
+            opts += ["-rtsp_transport", rtsp_input_transport]
+        if scheme in ("http", "https", "rtmp", "rtmps"):
+            opts += [
+                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            ]
+        opts += ["-rw_timeout", "20000000"]      # 20 秒无数据即失败，交给上层重连
+    elif loop:
+        opts += ["-stream_loop", "-1"]           # 懒循环：播完立刻从头再来，PTS 连续递增
+    return opts
+
+
 def build_ffmpeg_cmd(ffmpeg: str, source: str, *, codec: str, width: int, height: int,
                      fps: float, kbps: int, preset: str = "veryfast",
                      rtsp_input_transport: str = "tcp",
                      network: bool | None = None, loop: bool = True,
                      input_args: Sequence[str] = ()) -> List[str]:
-    """构造拉流 + 转码命令。
+    """构造拉流 + 转码命令（输出 MPEG-TS 到 stdout，供 RTSP 服务再打包成 RTP）。
 
     source 可以是本地文件，也可以是网络地址：
       · 本地文件 + loop=True：-stream_loop -1 循环播放，等价于「永不结束的摄像机」
@@ -84,52 +146,88 @@ def build_ffmpeg_cmd(ffmpeg: str, source: str, *, codec: str, width: int, height
         network = is_network_source(source)
 
     gop = max(1, int(round(fps)))              # 1 秒一个关键帧，接近摄像机默认 I 帧间隔
-    vf = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bicubic,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
-        f"fps={fps},format=yuv420p"
-    )
 
-    if codec == "h265":
-        encoder = [
-            "-c:v", "libx265", "-preset", preset, "-tune", "zerolatency",
-            "-x265-params",
-            f"aud=1:keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:"
-            f"repeat-headers=1:log-level=error",
-        ]
-    else:
-        encoder = [
-            "-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
-            "-profile:v", "high", "-pix_fmt", "yuv420p",
-            "-x264-params",
-            f"aud=1:keyint={gop}:min-keyint={gop}:scenecut=0:bframes=0:repeat-headers=1",
-        ]
+    return [
+        ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin",
+        *_input_args(source, network=network, loop=loop,
+                     rtsp_input_transport=rtsp_input_transport),
+        *input_args,
+        "-i", source,
+        "-map", "0:v:0", "-an", "-sn", "-dn",
+        "-vf", _scale_filter(width, height, fps),
+        *_encoder_args(codec, preset, gop),
+        "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k",
+        "-g", str(gop), "-bf", "0",
+        "-bsf:v", "dump_extra",                    # 每个关键帧前重复 SPS/PPS
+        "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1",
+        "-f", "mpegts", "pipe:1",
+    ]
 
-    input_opts: List[str] = ["-fflags", "+genpts"]
+
+# 这些协议本身就是「实时流」，按实时速率读取即可；HTTP(S) 上的 mp4 / 有限 m3u8 属于点播，
+# 必须用 -re 限速，否则会瞬间把整段片子灌满网络。
+LIVE_INPUT_SCHEMES = {"rtsp", "rtsps", "rtmp", "rtmps", "udp", "rtp", "srt"}
+
+
+def build_udp_cmd(ffmpeg: str, source: str, target: str, *, codec: str, width: int,
+                  height: int, fps: float, kbps: int, udp_format: str = "mpegts",
+                  ttl: int = 16, preset: str = "veryfast",
+                  rtsp_input_transport: str = "tcp", network: bool | None = None,
+                  loop: bool = True, input_args: Sequence[str] = (),
+                  sdp_file: str | None = None) -> List[str]:
+    """构造「直接发 UDP」的 ffmpeg 命令（不经过自研 RTP 打包器）。
+
+    · ``-re``：按实时速率读入。本地文件不加这个开关会被 ffmpeg 全速读完，
+      几秒钟就把整段片子灌进网络，接收端只能看到一堆花屏/丢包。
+    · 本地文件 + loop=True 时再加 ``-stream_loop -1``，等价于永不结束的摄像机。
+    · ``udp_format="mpegts"`` → ``-f mpegts udp://host:port?pkt_size=1316&ttl=N``；
+      ``udp_format="rtp"`` → ``-f rtp rtp://host:port?pkt_size=1316&ttl=N``。
+    · 1316 = 1500(以太网 MTU) - 20(IP) - 8(UDP) + 44(TS 复用开销)，是 UDP 承载 TS 的常用包长。
+    · RTP 形态额外用 ``-sdp_file`` 落一份 SDP：VLC 能直接吃 ``rtp://@host:port``，
+      但 ffmpeg 家族（ffplay/ffprobe）收纯 RTP 需要这份 SDP 才知道负载类型是 MPEG-TS。
+    """
+    from ..models import is_network_source
+
+    if network is None:
+        network = is_network_source(source)
+
+    gop = max(1, int(round(fps)))
+    input_opts: List[str] = []
     if network:
+        input_opts += _input_args(source, network=True, loop=loop,
+                                 rtsp_input_transport=rtsp_input_transport)
         scheme = source.split("://", 1)[0].strip().lower()
-        if scheme in ("rtsp", "rtsps"):
-            input_opts += ["-rtsp_transport", rtsp_input_transport]
-        if scheme in ("http", "https", "rtmp", "rtmps"):
-            input_opts += [
-                "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-            ]
-        input_opts += ["-rw_timeout", "20000000"]      # 20 秒无数据即失败，交给上层重连
-    elif loop:
-        input_opts += ["-stream_loop", "-1"]           # 懒循环：播完立刻从头再来，PTS 连续递增
+        if scheme not in LIVE_INPUT_SCHEMES:
+            input_opts.insert(0, "-re")        # 网络点播（http mp4 / 有限 m3u8）同样要限速
+    else:
+        input_opts += _input_args(source, network=False, loop=loop,
+                                 rtsp_input_transport=rtsp_input_transport)
+        input_opts.insert(0, "-re")            # 本地文件：必须按实时速率读
+
+    muxer = "rtp" if (udp_format or "").lower() == "rtp" else "mpegts"
+    sep = "&" if "?" in target else "?"
+    dest = f"{target}{sep}pkt_size=1316&ttl={int(ttl)}"
+    sdp_opts: List[str] = []
+    if muxer == "rtp" and sdp_file:
+        sdp_opts = ["-sdp_file", sdp_file]
 
     return [
         ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostdin",
         *input_opts, *input_args,
         "-i", source,
         "-map", "0:v:0", "-an", "-sn", "-dn",
-        "-vf", vf,
-        *encoder,
+        "-vf", _scale_filter(width, height, fps),
+        # UDP 是「谁都能随时接入」的裸流：关掉 zerolatency(sliced-threads)、
+        # 强制参数集随每个关键帧进码流，接收端中途打开才能立刻解码出画面
+        *_encoder_args(codec, preset, gop, low_latency=False, inband_headers=True),
         "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k",
         "-g", str(gop), "-bf", "0",
-        "-bsf:v", "dump_extra",                    # 每个关键帧前重复 SPS/PPS
+        "-bsf:v", "dump_extra",
         "-muxdelay", "0", "-muxpreload", "0", "-flush_packets", "1",
-        "-f", "mpegts", "pipe:1",
+        # 每秒输出一次进度（frame=…），用来判断「真的在发包」并把帧数显示到界面
+        "-progress", "pipe:2", "-stats_period", "1",
+        *sdp_opts,
+        "-f", muxer, dest,
     ]
 
 
