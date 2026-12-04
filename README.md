@@ -141,7 +141,7 @@
 ### 方式一：下载 exe（推荐，免安装）
 
 到 [Releases](https://github.com/lp2924/rtsp-cam-sim/releases/latest) 下载最新版本的
-`RtspCamSim-v1.1.0-win64.exe`（约 100 MB），双击运行即可。文件名里的版本号随版本更新。
+`RtspCamSim-v1.1.1-win64.exe`（约 100 MB），双击运行即可。文件名里的版本号随版本更新。
 
 - **已内置 ffmpeg / ffprobe**，不用装 Python，也不用单独装 ffmpeg
 - 未做代码签名：首次运行若被 SmartScreen 拦下，点「更多信息 → 仍要运行」
@@ -150,7 +150,7 @@
 - 想核对下载是否完整（文件名换成你实际下载到的那个）：
 
 ```bat
-certutil -hashfile RtspCamSim-v1.1.0-win64.exe SHA256
+certutil -hashfile RtspCamSim-v1.1.1-win64.exe SHA256
 ```
 
   每个 Release 页面都记录了对应版本的 SHA256，比对一致即可。
