@@ -242,7 +242,8 @@ class StreamSource:
             return
 
         self._proc = proc
-        threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+        drain = threading.Thread(target=self._drain_stderr, args=(proc,), daemon=True)
+        drain.start()
 
         demux = TsDemuxer(spec.codec)
         codec = spec.codec
@@ -303,6 +304,7 @@ class StreamSource:
 
                     if is_key and self.state == "starting" and self._params_event.is_set():
                         self.state = "running"
+                        self.last_error = ""        # 恢复了就把上一轮的报错清掉
 
                     for channel in self._snapshot():
                         try:
@@ -330,6 +332,7 @@ class StreamSource:
                 except Exception:
                     pass
             self._clock_base = rt_clock + frame_delta     # 下一轮从这里接着走，时间戳不回退
+            drain.join(timeout=1.5)                       # 等 stderr 收尾，别读到空尾巴
             if not self._stopping:
                 rc = proc.poll()
                 if rc == 0 and self.frame_count > frames0:
@@ -337,7 +340,10 @@ class StreamSource:
                     self._last_clean_eof = True
                 elif self.state != "error":
                     self.state = "error"
-                    tail = "\n".join(list(self._err_lines)[-3:]) or "编码进程意外退出"
+                    tail = "\n".join(list(self._err_lines)[-3:])
+                    if not tail:
+                        tail = (f"ffmpeg 已退出（返回码 {rc}），没有任何错误输出；"
+                                f"多为视频源断流/直链失效导致的空退出")
                     self.last_error = tail
                     self._log("error", f"[{spec.name}] 编码失败：{tail}")
 

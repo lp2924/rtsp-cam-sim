@@ -557,6 +557,35 @@ def main() -> int:
            f"state={mid_state} 解出帧数={frames} 参数集告警={pps_errors} rc={rc}")
     engine.stop_stream(mid_spec.id)
 
+    # (g) UDP + 网络源循环：每轮播完 ffmpeg 都是「正常退出」，不能被判成故障。
+    #     ffmpeg 的 -progress 里 frame= 是每个进程各自的计数（每轮从 1 重新数），
+    #     没把上一轮的累计值加回去时，第二遍起就会误报「UDP 发送进程意外退出」，
+    #     并让循环退化成「3s/6s/9s… 的故障重连」。用 2 秒片段在十几秒里跑好几轮来盯这个回归。
+    loop_httpd = start_http_server(os.path.join(ROOT, "samples"), 8098)
+    loop_port = free_udp_port(mid_port + 1)
+    loop_spec = udp_spec_of("UDP-LOOP", loop_port, "mpegts", [])
+    loop_spec.source = "http://127.0.0.1:8098/short_2s.mp4"
+    loop_spec.width, loop_spec.height, loop_spec.kbps = 640, 360, 512
+    engine.start_stream(loop_spec)
+    loop_sender = engine.udp_sources.get(loop_spec.id)
+    loop_errors: list[str] = []
+    frames_seen: list[int] = []
+    loop_deadline = time.time() + 14
+    while time.time() < loop_deadline:
+        time.sleep(0.5)
+        if loop_sender:
+            if loop_sender.last_error:
+                loop_errors.append(loop_sender.last_error)
+            frames_seen.append(loop_sender.frame_count)
+    loop_frames = loop_sender.frame_count if loop_sender else 0
+    monotonic = all(b >= a for a, b in zip(frames_seen, frames_seen[1:]))
+    report("UDP + 网络源循环：多轮重播不被误判为失败",
+           not loop_errors and loop_frames >= 100 and monotonic,
+           f"帧数={loop_frames} 单调递增={'是' if monotonic else '否'}"
+           + (f" 误报={loop_errors[0][:80]}" if loop_errors else ""))
+    engine.stop_stream(loop_spec.id)
+    loop_httpd.shutdown()
+
     # --- 5. 停止后客户端应拿不到流 ---
     engine.stop_stream(spec.id)
     time.sleep(0.5)

@@ -82,7 +82,8 @@ class UdpSender:
 
         self.state = "idle"                 # idle / starting / running / error / stopped
         self.last_error = ""
-        self.frame_count = 0
+        self.frame_count = 0                # 累计出帧数（跨多次进程/循环）
+        self._frame_base = 0                # 本轮进程启动时的累计值，progress 的 frame= 是每进程计数
         self.byte_count = 0
         self.sdp_path = ""                  # RTP 形态下落的 SDP 文件（mpegts 为空）
         self._last_clean_eof = False
@@ -194,6 +195,7 @@ class UdpSender:
     def _run_once(self) -> None:
         spec = self.spec
         frames0 = self.frame_count
+        self._frame_base = frames0          # 新进程的 frame= 从 1 重新数，加回这个基数才是累计值
         self._last_clean_eof = False
         try:
             source, input_args = self._resolve_source()
@@ -241,17 +243,20 @@ class UdpSender:
             return
 
         self._proc = proc
-        threading.Thread(target=self._drain, args=(proc,), daemon=True).start()
+        drain = threading.Thread(target=self._drain, args=(proc,), daemon=True)
+        drain.start()
 
         begun = time.monotonic()
         while not self._stopping and proc.poll() is None:
             if self.state == "starting" and self.frame_count > frames0:
                 self.state = "running"
+                self.last_error = ""            # 恢复了就把上一轮的报错清掉
                 self._log("info", f"[{spec.name}] 正在发送：{spec.udp_url()}"
                                   f"（{spec.udp_format_text}）")
             elif self.state == "starting" and time.monotonic() - begun > 8:
                 # 没有进度输出但进程还活着：按已启动处理，避免界面一直卡在「启动中」
                 self.state = "running"
+                self.last_error = ""
                 self._log("warn", f"[{spec.name}] 未收到进度输出，进程仍在运行"
                                   f"（{spec.udp_url()}）")
             time.sleep(0.15)
@@ -259,11 +264,21 @@ class UdpSender:
         rc = proc.poll()
         if self._stopping:
             return
-        if rc == 0 and self.frame_count > frames0:
+        # 等一会儿 stderr 收尾：进程刚退出时最后几行可能还在管道里，
+        # 不等就会读到空尾巴，界面只剩一句「意外退出」，什么线索都没有
+        drain.join(timeout=1.5)
+        # rc=0 且（出过帧 或 已经正常跑了几秒）= 这段片子播完了，不是故障。
+        # 短片子（2 秒）可能来不及打一条 frame= 进度，所以留了时间兜底。
+        ran_seconds = time.monotonic() - begun
+        if rc == 0 and (self.frame_count > frames0 or ran_seconds > 5):
             self._last_clean_eof = True
+            self.last_error = ""
         elif self.state != "error":
             self.state = "error"
-            tail = "\n".join(list(self._err_lines)[-3:]) or "UDP 发送进程意外退出"
+            tail = "\n".join(list(self._err_lines)[-3:])
+            if not tail:
+                tail = (f"ffmpeg 已退出（返回码 {rc}），没有任何错误输出；"
+                        f"多为视频源断流/直链失效导致的空退出，稍后会自动重连")
             self.last_error = tail
             self._log("error", f"[{spec.name}] UDP 输出失败：{tail}")
 
@@ -277,7 +292,9 @@ class UdpSender:
                     continue
                 matched = _FRAME_RE.match(line)
                 if matched:
-                    self.frame_count = int(matched.group(1))
+                    # frame= 是「本进程」的计数，从 1 重新数；加基数还原成累计值，
+                    # 否则每轮循环都会把界面上的帧数打回去，还会让「正常播完」被误判成失败
+                    self.frame_count = self._frame_base + int(matched.group(1))
                     if self.state == "starting" and self.frame_count > 0:
                         self.state = "running"
                     continue
